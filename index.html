@@ -55,6 +55,8 @@ const cv = $('cv'), ctx = cv.getContext('2d');
 const vid = $('vid'), hint = $('hint'), status = $('status');
 const proc = document.createElement('canvas'), pctx = proc.getContext('2d', { willReadFrequently: true });
 const demo = document.createElement('canvas'), dctx = demo.getContext('2d');
+// the camera frame that hand tracking last looked at: we draw this one, so the window and your hands stay in sync
+const snap = document.createElement('canvas'), sctx = snap.getContext('2d');
 let W = 0, H = 0, dpr = 1, mode = null, facing = 'user', stream = null;
 let landmarker = null, lastVT = -1, hands = [], shape = null, shapeAlpha = 0, lastSeen = 0;
 let palIdx = 0, shimmer = true, demoPts = null, demoTouched = false, drag = -1;
@@ -96,7 +98,7 @@ const LUTS = PALS.map(([, stops]) => {
 
 /* ---------- source image (camera or demo scene) ---------- */
 function source(){
-  if (mode === 'cam' && vid.videoWidth) return { el: vid, w: vid.videoWidth, h: vid.videoHeight, mirror: facing === 'user' };
+  if (mode === 'cam' && snap.width > 1) return { el: snap, w: snap.width, h: snap.height, mirror: facing === 'user' };
   return { el: demo, w: demo.width, h: demo.height, mirror: false };
 }
 function coverRect(s){
@@ -149,17 +151,52 @@ function toScreen(lms, s){
   return lms.map(l => V(s.mirror ? W - (r.x + l.x * r.w) : r.x + l.x * r.w, r.y + l.y * r.h));
 }
 function polyArea(P){ let a = 0; P.forEach((p, i) => { const q = P[(i + 1) % P.length]; a += p.x * q.y - q.x * p.y; }); return Math.abs(a / 2); }
-function targetShape(){
-  if (hands.length >= 2){
-    const [A, B] = hands[0][0].x < hands[1][0].x ? hands : [hands[1], hands[0]];
-    return [A[8], B[8], B[4], A[4]];            // index, index, thumb, thumb
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+// two hand slots (left / right of screen). A slot remembers its hand briefly so a dropped frame doesn't flicker.
+const slots = [{ lm: null, seen: -1e9, open: false }, { lm: null, seen: -1e9, open: false }];
+function updateSlots(list, t){
+  let pairs = [];
+  if (list.length >= 2){
+    const [a, b] = list[0][0].x < list[1][0].x ? list : [list[1], list[0]];
+    pairs = [[0, a], [1, b]];
+  } else if (list.length === 1){
+    const h = list[0], live = slots.map(s => s.lm && t - s.seen < 400);
+    let k = h[0].x < W / 2 ? 0 : 1;
+    if (live[0] && live[1]) k = dist(h[0], slots[0].lm[0]) < dist(h[0], slots[1].lm[0]) ? 0 : 1;
+    else if (live[0] || live[1]){ const o = live[0] ? 0 : 1; if (dist(h[0], slots[o].lm[0]) < W * .25) k = o; }
+    pairs = [[k, h]];
   }
-  if (hands.length === 1){ const h = hands[0]; return [h[8], h[4], mid(h[2], h[5])]; }
-  return null;
+  pairs.forEach(([k, h]) => {
+    const sl = slots[k]; sl.lm = h; sl.seen = t;
+    // open/closed with hysteresis: thumb-to-index gap compared with the size of the hand
+    const g = dist(h[4], h[8]) / (dist(h[0], h[9]) || 1);
+    if (sl.open && g < .3) sl.open = false;
+    else if (!sl.open && g > .45) sl.open = true;
+  });
 }
-function follow(T){
-  if (!shape || shape.length !== T.length){ shape = T.map(p => V(p.x, p.y)); return; }
-  shape = shape.map((p, i) => V(p.x + (T[i].x - p.x) * .55, p.y + (T[i].y - p.y) * .55));
+// corners: 0 left index, 1 right index, 2 right thumb, 3 left thumb
+function targets(t){
+  const alive = slots.map(s => s.lm && t - s.seen < 180);
+  if (!alive[0] && !alive[1]) return null;
+  const pin = s => mid(s.lm[4], s.lm[8]), crook = s => mid(s.lm[2], s.lm[5]);
+  const side = k => {
+    const s = slots[k];
+    if (alive[k]) return s.open ? [s.lm[8], s.lm[4]] : [pin(s), pin(s)];
+    const o = slots[1 - k], p = o.open ? crook(o) : pin(o);   // other hand alone: triangle with its own crook
+    return [p, p];
+  };
+  const [Li, Lt] = side(0), [Ri, Rt] = side(1);
+  return [Li, Ri, Rt, Lt];
+}
+// springy corners: snappy, with a little overshoot so the window flings open
+let vel = null, lastT = 0;
+function spring(T, dt){
+  const k = 900, c = 2 * Math.sqrt(k) * .5;
+  shape = shape.map((p, i) => {
+    const v = vel[i];
+    v.x += (k * (T[i].x - p.x) - c * v.x) * dt; v.y += (k * (T[i].y - p.y) - c * v.y) * dt;
+    return V(p.x + v.x * dt, p.y + v.y * dt);
+  });
 }
 
 function setHint(t){ hint.textContent = t; hint.style.opacity = t ? 1 : 0; }
@@ -167,19 +204,32 @@ function setHint(t){ hint.textContent = t; hint.style.opacity = t ? 1 : 0; }
 /* ---------- frame ---------- */
 function frame(t){
   if (mode === 'demo') drawDemo(t);
+  if (mode === 'cam' && vid.readyState >= 2 && vid.videoWidth && vid.currentTime !== lastVT){
+    lastVT = vid.currentTime;
+    if (snap.width !== vid.videoWidth || snap.height !== vid.videoHeight){ snap.width = vid.videoWidth; snap.height = vid.videoHeight; }
+    sctx.drawImage(vid, 0, 0);
+    if (landmarker){
+      try { hands = (landmarker.detectForVideo(snap, t).landmarks || []).map(l => toScreen(l, source())); } catch { hands = []; }
+      updateSlots(hands, t);
+    }
+  }
   const s = source(), r = coverRect(s);
 
-  if (mode === 'cam' && landmarker && vid.readyState >= 2 && vid.currentTime !== lastVT){
-    lastVT = vid.currentTime;
-    try { hands = (landmarker.detectForVideo(vid, t).landmarks || []).map(l => toScreen(l, s)); } catch { hands = []; }
-  }
-
   if (mode === 'cam'){
-    const T = targetShape();
-    if (T && polyArea(T) > 300){ follow(T); lastSeen = t; }
-    const on = t - lastSeen < 250;
-    shapeAlpha += ((on ? 1 : 0) - shapeAlpha) * .3;
-    setHint(on || shapeAlpha > .2 ? '' : 'Make an L with each hand');
+    const dt = Math.min(.033, Math.max(.001, (t - lastT) / 1000)); lastT = t;
+    let T = targets(t);
+    if (T) lastSeen = t;
+    else if (shape) { const c = shape.reduce((a, p) => V(a.x + p.x / 4, a.y + p.y / 4), V(0, 0)); T = shape.map(() => c); } // hands gone: shrink away
+    if (T){
+      const opening = polyArea(T) > 500;
+      if (opening && shapeAlpha < .01){                        // start growing out from the middle
+        const c = T.reduce((a, p) => V(a.x + p.x / 4, a.y + p.y / 4), V(0, 0));
+        shape = T.map(() => V(c.x, c.y)); vel = T.map(() => V(0, 0)); shapeAlpha = .02;
+      }
+      if (shapeAlpha > 0) spring(T, dt);
+      shapeAlpha = opening ? Math.min(1, shapeAlpha + .25) : (polyArea(shape) < 300 ? 0 : shapeAlpha);
+    }
+    setHint(t - lastSeen > 800 ? 'Make an L with each hand. Pinch to close it.' : '');
   } else {
     if (!demoTouched){
       const cx = W / 2, cy = H * .45, a = Math.min(W, H) * .3, k = t / 1000;
@@ -256,7 +306,7 @@ $('go').onclick = async () => {
     const VER = '0.10.14', base = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
     const mp = await import(`${base}/vision_bundle.mjs`);
     const fs = await mp.FilesetResolver.forVisionTasks(`${base}/wasm`);
-    const opts = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: d }, runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: .5, minTrackingConfidence: .4 });
+    const opts = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: d }, runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: .6, minHandPresenceConfidence: .6, minTrackingConfidence: .5 });
     try { landmarker = await mp.HandLandmarker.createFromOptions(fs, opts('GPU')); }
     catch { landmarker = await mp.HandLandmarker.createFromOptions(fs, opts('CPU')); }
   } catch {
